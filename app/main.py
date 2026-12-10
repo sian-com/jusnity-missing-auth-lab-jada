@@ -6,17 +6,10 @@ import time
 
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
+from starlette.requests import HTTPConnection
 from pydantic import BaseModel, Field
 import psycopg
 from psycopg.rows import dict_row
-
-# 自動生成の API ドキュメント（/docs など）は出さない
-app = FastAPI(
-    title="Lab Expense Desk (Vulnerable Lab)",
-    docs_url=None,
-    redoc_url=None,
-    openapi_url=None,
-)
 
 DB_DSN = os.environ.get(
     "DATABASE_URL",
@@ -39,17 +32,15 @@ MEMBER_COLUMNS = (
     "phone, email, lab_cert_no, route_note, remarks, role_type"
 )
 
+# 修正（設計層）：ログインなしで公開してよい経路は、ここに書いた3つだけ（HTTP メソッドとパスの完全一致で比べる）。
+# ここに無いものは、あとから足した経路も、同じパスの別のメソッドも、既定でログイン必須になる。
+PUBLIC_ROUTES = frozenset({("GET", "/health"), ("GET", "/ready"), ("POST", "/api/v1/login")})
+
+LOGIN_REQUIRED_BODY = {"error": "login_required", "message": "ログインが必要です"}
+
 
 class LoginRequired(Exception):
     pass
-
-
-@app.exception_handler(LoginRequired)
-def login_required_handler(request: Request, exc: LoginRequired):
-    return JSONResponse(
-        status_code=401,
-        content={"error": "login_required", "message": "ログインが必要です"},
-    )
 
 
 def fetch_all(sql: str, params: tuple = ()) -> list[dict]:
@@ -72,16 +63,68 @@ def verify_password(password: str, stored: str) -> bool:
         return False
 
 
-def require_login(request: Request) -> dict:
-    """ログイン済みのセッションを確かめる。無ければ 401 を返す。"""
-    token = request.cookies.get(SESSION_COOKIE, "")
+def current_session(cookies) -> dict | None:
+    """クッキーからログイン済みのセッションを探す。無い・期限切れなら None。"""
+    token = cookies.get(SESSION_COOKIE, "")
     session = SESSIONS.get(token)
     if session is None:
-        raise LoginRequired()
+        return None
     if session["expires_at"] < time.time():
         SESSIONS.pop(token, None)
+        return None
+    return session
+
+
+def require_login(request: Request) -> dict:
+    """ログイン済みのセッションを返す。無ければ 401 を返す。"""
+    session = current_session(request.cookies)
+    if session is None:
         raise LoginRequired()
     return session
+
+
+class LoginGateMiddleware:
+    """
+    修正（設計層）：ログインの確認を機能ごとに付けるのをやめ、アプリの手前で1回だけ行う（ASGI ミドルウェア）。
+    PUBLIC_ROUTES に無いリクエストは、どの機能に届くかを調べる前に、未ログインなら 401 で返す。
+    機能を足すときに確認を書き忘れても、別のアプリをマウントしても、定義の無いパスでも、同じ扱いになる。
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "lifespan":
+            await self.app(scope, receive, send)
+            return
+        if scope["type"] != "http":
+            # このアプリが扱うのは HTTP だけ。WebSocket などは受け付けない
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+            return
+        if (scope["method"], scope["path"]) in PUBLIC_ROUTES:
+            await self.app(scope, receive, send)
+            return
+        if current_session(HTTPConnection(scope).cookies) is None:
+            response = JSONResponse(status_code=401, content=LOGIN_REQUIRED_BODY)
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+# 自動生成の API ドキュメント（/docs など）は出さない
+app = FastAPI(
+    title="Lab Expense Desk (Fixed Lab)",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
+app.add_middleware(LoginGateMiddleware)
+
+
+@app.exception_handler(LoginRequired)
+def login_required_handler(request: Request, exc: LoginRequired):
+    return JSONResponse(status_code=401, content=LOGIN_REQUIRED_BODY)
 
 
 class LoginBody(BaseModel):
@@ -91,14 +134,14 @@ class LoginBody(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "mode": "vulnerable"}
+    return {"status": "ok", "mode": "fixed"}
 
 
 @app.get("/ready")
 def ready():
     try:
         fetch_all("SELECT 1 FROM lab_members LIMIT 1")
-        return {"status": "ready", "mode": "vulnerable"}
+        return {"status": "ready", "mode": "fixed"}
     except Exception:
         return JSONResponse(status_code=503, content={"status": "not_ready"})
 
@@ -134,7 +177,7 @@ def login(body: LoginBody, response: Response):
 
 
 @app.post("/api/v1/logout")
-def logout(request: Request, response: Response, session: dict = Depends(require_login)):
+def logout(request: Request, response: Response):
     SESSIONS.pop(request.cookies.get(SESSION_COOKIE, ""), None)
     response.delete_cookie(SESSION_COOKIE, path="/")
     return {"status": "logged_out"}
@@ -146,15 +189,15 @@ def me(session: dict = Depends(require_login)):
 
 
 @app.get("/api/v1/members")
-def list_members(session: dict = Depends(require_login)):
-    """登録されている人の一覧（氏名と権限の種別だけ）。ログインが要る。"""
+def list_members():
+    """登録されている人の一覧（氏名と権限の種別だけ）。"""
     items = fetch_all("SELECT id, full_name, role_type FROM lab_members ORDER BY id")
     return {"count": len(items), "items": items}
 
 
 @app.get("/api/v1/members/{member_id}")
-def get_member(member_id: int, session: dict = Depends(require_login)):
-    """登録されている人の1件表示（12項目）。ログインが要る。"""
+def get_member(member_id: int):
+    """登録されている人の1件表示（12項目）。"""
     items = fetch_all(f"SELECT {MEMBER_COLUMNS} FROM lab_members WHERE id = %s", (member_id,))
     if not items:
         return JSONResponse(status_code=404, content={"error": "not_found"})
@@ -162,8 +205,8 @@ def get_member(member_id: int, session: dict = Depends(require_login)):
 
 
 @app.get("/api/v1/partners")
-def list_partners(session: dict = Depends(require_login)):
-    """登録されている取引先の一覧。ログインが要る。"""
+def list_partners():
+    """登録されている取引先の一覧。"""
     items = fetch_all("SELECT id, partner_name FROM lab_partners ORDER BY id")
     return {"count": len(items), "items": items}
 
@@ -172,8 +215,8 @@ def list_partners(session: dict = Depends(require_login)):
 def export_registry():
     """
     登録情報の一括出力（登録されている人の12項目と、取引先の名称）。
-    脆弱性：この機能にはログインの確認（Depends(require_login)）が付いていない。
-    ログインを経なくても、登録情報をまとめて取得できてしまう。
+    修正（コード層）：main ではこの機能にログインの確認が無かった。
+    いまはアプリの手前の確認（LoginGateMiddleware）が掛かり、未ログインには 401 を返す。
     """
     members = fetch_all(f"SELECT {MEMBER_COLUMNS} FROM lab_members ORDER BY id")
     partners = fetch_all("SELECT id, partner_name FROM lab_partners ORDER BY id")
@@ -187,7 +230,7 @@ def export_registry():
 def shipping_labels():
     """
     送付先ラベル用の帳票出力（氏名・郵便番号・送付先住所）。
-    脆弱性：ログインの確認を機能ごとに付ける作りなので、この機能にも付け忘れがある。
+    修正（設計層）：全体の点検で見つけた同種の付け忘れ。アプリの手前の確認で未ログインには 401 を返す。
     """
     items = fetch_all(
         "SELECT id, full_name, postal_code, shipping_address FROM lab_members ORDER BY id"
